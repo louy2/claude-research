@@ -18,7 +18,7 @@ use hexpat::interp::dump::DumpOptions;
 use hexpat::{Runtime, Value};
 
 fn usage() -> ExitCode {
-    eprintln!("usage:\n  hexpat parse <pattern> [-I dir]...\n  hexpat run <pattern> <data> [-I dir]... [--json [-m]] [--tree-json] [--format] [--hidden] [--max-entries N] [--in name=value]... [--no-measure-checks]\n  hexpat format -p <pattern> -i <data> [-I dir]... [-f json] [-m] [-o file]\n  hexpat emit-vest <pattern> [-I dir]... [-o file] [--root TYPE]\n  hexpat termination <pattern> [-I dir]... [--all]\n  hexpat lint <pattern> [data] [-I dir]... [--all]\n  hexpat emit-asn1 <pattern> [-I dir]... [-o dir] [--module NAME] [--max-len N] [--twos-complement] [--inline-enums] [--root TYPE]");
+    eprintln!("usage:\n  hexpat parse <pattern> [-I dir]...\n  hexpat run <pattern> <data> [-I dir]... [--json [-m]] [--tree-json] [--format] [--hidden] [--max-entries N] [--in name=value]... [--no-measure-checks]\n  hexpat format -p <pattern> -i <data> [-I dir]... [-f json] [-m] [-o file]\n  hexpat emit-vest <pattern> [-I dir]... [-o file] [--root TYPE]\n  hexpat termination <pattern> [-I dir]... [--all]\n  hexpat lint <pattern> [data] [-I dir]... [--all]\n  hexpat emit-asn1 <pattern> [-I dir]... [-o dir] [--module NAME] [--max-len N] [--twos-complement] [--inline-enums] [--root TYPE]\n  hexpat version");
     ExitCode::from(2)
 }
 
@@ -131,8 +131,31 @@ fn real_main() -> ExitCode {
         "emit-asn1" => cmd_emit_asn1(&args),
         "termination" => cmd_termination(&args),
         "lint" => cmd_lint(&args),
+        "version" | "--version" | "-V" => cmd_version(),
         _ => usage(),
     }
+}
+
+/// Prints the version of this program and which Z3 solver it would use.
+fn cmd_version() -> ExitCode {
+    use hexpat::smt::{has_embedded, solver, Origin};
+    let solver = match solver() {
+        Some(s) => {
+            let origin = match s.origin {
+                Origin::Variable => "named by HEXPAT_Z3",
+                Origin::Embedded => "embedded",
+                Origin::BesideProgram => "next to this program",
+                Origin::Path => "on the PATH",
+                Origin::Verus => "from scripts/setup-verus.sh",
+            };
+            format!("{} ({}): {}", s.version, origin, s.path.display())
+        }
+        None if std::env::var_os("HEXPAT_Z3").is_some() => "none (HEXPAT_Z3 is `off` or does not name a Z3 binary that starts)".to_string(),
+        None if has_embedded() => "none (the embedded Z3 could not be unpacked or does not start on this system, and there is no `z3` next to this program or on the PATH; HEXPAT_Z3 can name one)".to_string(),
+        None => "none (no `z3` that starts next to this program or on the PATH; HEXPAT_Z3 can name one)".to_string(),
+    };
+    emit(&format!("hexpat {}\nsolver: {}\n", env!("CARGO_PKG_VERSION"), solver));
+    ExitCode::SUCCESS
 }
 
 /// Prints the termination verdict of every loop, unsized array and cycle
@@ -168,7 +191,7 @@ fn cmd_termination(args: &Args) -> ExitCode {
         println!("note: {}", n);
     }
     if !report.solver {
-        println!("note: Z3 was not found; the arguments that need it were not tried (set HEXPAT_Z3 or run scripts/setup-verus.sh)");
+        println!("note: no Z3 solver could be started; the arguments that need it were not tried (`hexpat version` shows what was looked for)");
     }
     let (proven, runtime, open) = report.count();
     println!(

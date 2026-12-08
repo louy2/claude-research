@@ -3,9 +3,12 @@
 //! (`termination`) and "can these two branch conditions hold together?"
 //! (`lint`).
 //!
-//! Z3 is optional. It is looked for in `$HEXPAT_Z3` (a path, or `off`), on
-//! the `PATH`, and where `scripts/setup-verus.sh` puts it. Without it the
-//! callers fall back to their syntactic checks and prove less.
+//! Z3 is optional. The first of these that starts is used: the binary
+//! `$HEXPAT_Z3` names (and no other, if the variable is set; `off` means
+//! none), a copy embedded at build time (`build.rs`), a `z3` next to the
+//! program, one on the `PATH`, and the one `scripts/setup-verus.sh`
+//! installs. Without a solver the callers fall back to their syntactic
+//! checks and prove less.
 //!
 //! Expressions are translated to SMT integers. The interpreter computes in
 //! 128 bits and only cuts a value down when it is stored in a typed
@@ -18,30 +21,174 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::ast::*;
 
-/// Where the Z3 binary is, if there is one to use.
-pub fn find_z3() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("HEXPAT_Z3") {
-        if v == "off" || v.is_empty() {
-            return None;
-        }
-        let p = PathBuf::from(v);
-        return p.is_file().then_some(p);
-    }
-    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("z3")).collect()).unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join("verus/verus-x86-linux/z3"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+/// How the solver in use was found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// Named by `$HEXPAT_Z3`.
+    Variable,
+    /// Built into this program and unpacked to the cache directory.
+    Embedded,
+    /// In the directory of this program.
+    BesideProgram,
+    /// On the `PATH`.
+    Path,
+    /// Where `scripts/setup-verus.sh` puts it.
+    Verus,
 }
 
-/// True if a Z3 binary was found.
+/// A Z3 binary that answered a version request.
+#[derive(Clone, Debug)]
+pub struct Solver {
+    pub path: PathBuf,
+    pub origin: Origin,
+    /// What `z3 -version` printed, for example `Z3 version 4.16.0 - 64 bit`.
+    pub version: String,
+}
+
+/// The solver to use, if there is one. It is looked for once per process;
+/// a candidate that does not start (a build for another system, say) is
+/// passed over for the next.
+pub fn solver() -> Option<&'static Solver> {
+    static FOUND: OnceLock<Option<Solver>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            candidates().into_iter().find_map(|(path, origin)| {
+                let version = probe(&path)?;
+                Some(Solver { path, origin, version })
+            })
+        })
+        .as_ref()
+}
+
+/// Where the Z3 binary is, if there is one to use.
+pub fn find_z3() -> Option<PathBuf> {
+    solver().map(|s| s.path.clone())
+}
+
+/// True if there is a Z3 binary that starts.
 pub fn available() -> bool {
-    find_z3().is_some()
+    solver().is_some()
+}
+
+/// True if this program was built with a solver inside.
+pub fn has_embedded() -> bool {
+    cfg!(hexpat_embedded_z3)
+}
+
+fn candidates() -> Vec<(PathBuf, Origin)> {
+    if let Some(v) = std::env::var_os("HEXPAT_Z3") {
+        if v == "off" || v.is_empty() {
+            return Vec::new();
+        }
+        return vec![(PathBuf::from(v), Origin::Variable)];
+    }
+    let name = format!("z3{}", std::env::consts::EXE_SUFFIX);
+    let mut found = Vec::new();
+    #[cfg(hexpat_embedded_z3)]
+    if let Some(path) = embedded::unpack() {
+        found.push((path, Origin::Embedded));
+    }
+    if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        found.push((dir.join(&name), Origin::BesideProgram));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        found.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| (d.join(&name), Origin::Path)));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        found.push((PathBuf::from(home).join("verus/verus-x86-linux/z3"), Origin::Verus));
+    }
+    found.retain(|(p, _)| p.is_file());
+    found
+}
+
+/// Runs `z3 -version`; the answer if it is one from Z3.
+fn probe(path: &Path) -> Option<String> {
+    let out = Command::new(path).arg("-version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next()?.trim();
+    (out.status.success() && line.starts_with("Z3 version")).then(|| line.to_string())
+}
+
+/// The solver that `build.rs` put into this program, and its unpacking.
+#[cfg(hexpat_embedded_z3)]
+mod embedded {
+    use std::fs;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    include!(concat!(env!("OUT_DIR"), "/embedded_z3.rs"));
+
+    /// Writes the embedded files to the cache directory, unless they are
+    /// there already, and returns the solver's path. Every file is
+    /// compared with the embedded bytes first, so a cut-off or altered
+    /// copy is replaced and not run.
+    pub(super) fn unpack() -> Option<PathBuf> {
+        let dir = cache_dir()?.join(format!("z3-{}", TAG));
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).ok()?;
+        for (name, bytes) in FILES {
+            place(&dir, name, bytes)?;
+        }
+        Some(dir.join(SOLVER))
+    }
+
+    /// `$HEXPAT_CACHE_DIR`, or `hexpat` in the user's cache directory.
+    /// Never a shared temporary directory: the files are run.
+    fn cache_dir() -> Option<PathBuf> {
+        let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+        if let Some(dir) = var("HEXPAT_CACHE_DIR") {
+            return Some(dir);
+        }
+        let base = if cfg!(windows) {
+            var("LOCALAPPDATA")?
+        } else if cfg!(target_os = "macos") {
+            var("HOME")?.join("Library").join("Caches")
+        } else {
+            match var("XDG_CACHE_HOME") {
+                Some(dir) => dir,
+                None => var("HOME")?.join(".cache"),
+            }
+        };
+        Some(base.join("hexpat"))
+    }
+
+    fn place(dir: &Path, name: &str, bytes: &[u8]) -> Option<()> {
+        let path = dir.join(name);
+        if same(&path, bytes) {
+            return Some(());
+        }
+        // Written under another name and renamed, so that a second process
+        // never sees half a file.
+        let tmp = dir.join(format!("{}.tmp{}", name, std::process::id()));
+        let written = write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+            // Another process may have put it there in the meantime.
+            return same(&path, bytes).then_some(());
+        }
+        Some(())
+    }
+
+    fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o700);
+        options.open(path)?.write_all(bytes)
+    }
+
+    fn same(path: &Path, bytes: &[u8]) -> bool {
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) && fs::read(path).is_ok_and(|b| b == bytes)
+    }
 }
 
 /// A running Z3 process that answers one query after another.
@@ -53,7 +200,7 @@ pub(crate) struct Z3 {
 
 impl Z3 {
     pub(crate) fn start() -> Option<Z3> {
-        let path = find_z3()?;
+        let path = &solver()?.path;
         let mut child = Command::new(path).args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);

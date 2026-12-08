@@ -64,11 +64,12 @@ formats/*.hexpat ──tree-sitter──▶ AST ──interpreter (vest_lib prim
 | `hexpat/src/emit.rs` | hexpat → Vest DSL |
 | `hexpat/src/emit_asn1.rs` | hexpat → ASN.1 + ACN (and the Scala test harness) |
 | `asn1-formats/` | ASN.1/ACN specs of `formats/`, ASN1SCC patch, verification results |
-| `hexpat/src/bin/hexpat.rs` | CLI: `parse`, `run`, `emit-vest` |
+| `hexpat/src/bin/hexpat.rs` | CLI: `parse`, `run`, `format`, `emit-vest`, `emit-asn1`, `termination`, `lint`, `version` |
 | `formats/` | CC0 patterns for popular formats (declarative subset) |
 | `vest-formats/` | generated `.vest` + generated verified Rust + end-to-end tests |
 | `interval-vest/` | `At`, backward scan and ranked-jump driver (`src/ranked.rs`), canonical Thrift compact (`src/thrift.rs`), strict ZIP and Parquet profiles (`src/zip.rs`, `src/parquet.rs`, `vest/*.vest`), fixtures |
-| `scripts/` | `fetch-corpus.sh`, `regen-formats.sh`, `setup-verus.sh`, `verify-vest.sh`, `make-zip-fixtures.py`, `make-parquet-fixtures.py`, `compare-imhex.py`, `setup-asn1-tools.sh`, `regen-asn1.sh`, `verify-asn1.sh` |
+| `scripts/` | `fetch-corpus.sh`, `regen-formats.sh`, `setup-verus.sh`, `verify-vest.sh`, `make-zip-fixtures.py`, `make-parquet-fixtures.py`, `compare-imhex.py`, `setup-asn1-tools.sh`, `regen-asn1.sh`, `verify-asn1.sh`, `fetch-z3.py`, `third-party-licenses.py` |
+| `packaging/` | what goes into the binary archives next to `hexpat`: `README.txt`, Z3's licence, the pattern the workflow checks the solver with |
 | `TODO.md` | open items: interpreter differences from ImHex, upstream reports, interval-vest next steps |
 
 ## Usage
@@ -176,10 +177,13 @@ one round of the loop symbolically and asks the Z3 solver whether a
 candidate value is non-negative at the start of every round and smaller at
 its end. Storing in a typed variable is modelled as the cut it is, so a
 counter that can wrap around has no ranking. Only variables with a
-declared integer type are followed. Z3 is optional: it is looked for in
-`$HEXPAT_Z3` (a path, or `off`), on the `PATH`, and where
-`scripts/setup-verus.sh` puts it. Without it the other arguments still
-run, and the summary says that Z3 was not found.
+declared integer type are followed. Z3 is optional. The first of these
+that starts is used: the binary `$HEXPAT_Z3` names (and no other, if the
+variable is set; `off` means none), a copy embedded in the `hexpat` binary
+(see [Binaries](#binaries)), a `z3` next to the `hexpat` binary, one on
+the `PATH`, and the one `scripts/setup-verus.sh` installs. `hexpat
+version` shows which. Without a solver the other arguments still run, and
+the summary says that none could be started.
 
 The exit code is 0 if everything is proven, 3 if the rest is decided by
 run-time checks, and 2 if something is not proven or a name was not resolved.
@@ -303,6 +307,53 @@ and `type::Magic`; with `-I <ImHex-Patterns>/includes` it loads and
 executes the real `.pat` standard library, where only the `builtin::std::*`
 functions are native.
 
+### Binaries
+
+`.github/workflows/hexpat-release.yml` (at the repository root) builds
+`hexpat` with Z3 4.16.0 embedded, so that `lint` and `termination` have
+their solver without anything else being installed:
+
+| Archive | Built on | Runs on |
+|---|---|---|
+| `hexpat-<version>-linux-x86_64.tar.gz` | `ubuntu-24.04`, linked for glibc 2.28 with `cargo zigbuild` | glibc 2.28 and later |
+| `hexpat-<version>-linux-aarch64.tar.gz` | `ubuntu-24.04-arm`, the same | glibc 2.28 and later; the embedded Z3 needs 2.38 |
+| `hexpat-<version>-macos-arm64.tar.gz` | `macos-15` | macOS 15 and later for the embedded Z3 |
+| `hexpat-<version>-macos-x86_64.tar.gz` | `macos-15-intel` | the same |
+| `hexpat-<version>-windows-x86_64.zip` | `windows-2025`, C runtime linked in | Windows 10 and later |
+
+Every push that touches `hexpat` runs the tests on all five and keeps the
+archives as workflow artifacts (named after the commit). Pushing a tag
+`hexpat-v<version>`, with the version of `hexpat/Cargo.toml`, also
+publishes them as a GitHub release with a `SHA256SUMS` file. Each archive
+holds the one binary, `packaging/README.txt`, this repository's `LICENSE`,
+Z3's licence and the licences of the Rust crates in the binary
+(`scripts/third-party-licenses.py`).
+
+How the solver gets in: `scripts/fetch-z3.py <platform> <dir>` downloads
+the `z3-solver` wheel for the platform from PyPI, checks it against the
+SHA-256 recorded in the script and extracts the solver (on Windows also
+the three C++ runtime libraries `z3.exe` imports). The wheels are used
+because their Linux x86-64 build runs on glibc 2.27; the archives on Z3's
+release page need 2.39. Building with `HEXPAT_EMBED_Z3=<dir>` makes
+`hexpat/build.rs` compile the files of that directory into the binary:
+
+```sh
+scripts/fetch-z3.py linux-x86_64 /tmp/z3
+HEXPAT_EMBED_Z3=/tmp/z3 cargo build --release -p hexpat
+```
+
+The first time a solver is needed, the files are written to
+`z3-<hash of the files>` in `$HEXPAT_CACHE_DIR`, or else in `hexpat` under
+the user's cache directory (`$XDG_CACHE_HOME` or `~/.cache`,
+`~/Library/Caches`, `%LOCALAPPDATA%`), with access for the user only, and
+Z3 runs from there. On every later start each file is compared with the
+embedded bytes before it is used, so a cut-off or altered copy is replaced
+and not run. Without a usable cache directory, or if the embedded Z3 does
+not start (an older glibc or macOS), the lookup goes on to the next place
+and in the end `hexpat` works without a solver. The macOS binaries are not
+signed with a developer certificate; `packaging/README.txt` says how to
+get past the quarantine mark of a browser download.
+
 ## The interpreter
 
 The evaluator follows the reference implementation's semantics: placements
@@ -418,4 +469,7 @@ the original bytes.
 
 Everything here is CC0-1.0. The ImHex-Patterns corpus (GPL-2.0) is used only
 as an external test input and is fetched on demand, never vendored. The
-patterns in `formats/` were written for this repository.
+patterns in `formats/` were written for this repository. The binary
+archives of the release workflow also contain an unmodified Z3 (MIT,
+`packaging/Z3-LICENSE.txt`) and the Rust crates `hexpat` is built from,
+with their licences in `THIRD-PARTY-LICENSES.txt`.
