@@ -31,7 +31,8 @@ use std::path::{Path, PathBuf};
 use crate::ast::*;
 use crate::error::Result;
 use crate::interp::{PatternKind, PatternRef, Runtime};
-use crate::termination::{counter_candidates, for_each_expr, for_each_stmt, literal, min_opt, mirror, split_and, An, Phase, TKind, Verdict};
+use crate::smt::{CallKind, Context, Translator};
+use crate::termination::{builtin_purity, counter_candidates, for_each_expr, for_each_stmt, literal, min_opt, mirror, split_and, An, FuncRef, Phase, Purity, TKind, Verdict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -66,7 +67,15 @@ impl std::fmt::Display for Finding {
 pub fn lint(source: &str, path: &Path, include_paths: &[PathBuf], all_files: bool) -> Result<Vec<Finding>> {
     let mut an = An::load(source, path, include_paths)?;
     let report = an.run();
-    let mut l = Linter { an, all_files, findings: Vec::new(), globals: HashMap::new(), pending_cases: Vec::new() };
+    let mut l = Linter {
+        an,
+        all_files,
+        findings: Vec::new(),
+        globals: HashMap::new(),
+        pending_cases: Vec::new(),
+        body_ns: Vec::new(),
+        body_assigned: HashSet::new(),
+    };
     let root = l.an.files[l.an.root_file].clone();
     for o in &report.obligations {
         if !all_files && o.file != root {
@@ -98,6 +107,44 @@ struct Linter {
     /// `missing-case` findings of the type being checked:
     /// (file, line, type, the type can be empty because of it, message).
     pending_cases: Vec<(usize, u32, usize, bool, String)>,
+    /// The namespace of the type body being checked, and the variables
+    /// that body assigns (their value differs from place to place).
+    body_ns: Vec<String>,
+    body_assigned: HashSet<String>,
+}
+
+/// What Z3 is told about the program when it compares branch conditions.
+struct Conditions<'a> {
+    l: &'a mut Linter,
+}
+
+impl Context for Conditions<'_> {
+    fn call(&mut self, name: &[String]) -> CallKind {
+        let ns = self.l.body_ns.clone();
+        let purity = match self.l.an.resolve_func(&ns, name) {
+            FuncRef::User(f) => self.l.an.purity(f),
+            FuncRef::Builtin(b) => builtin_purity(&b),
+            FuncRef::Unknown => Purity::Unknown,
+        };
+        match purity {
+            Purity::Pure => CallKind::Pure,
+            Purity::Reads => CallKind::Reads,
+            Purity::Unknown => CallKind::Unknown,
+        }
+    }
+
+    /// The value of an enum constant.
+    fn constant(&mut self, path: &[String]) -> Option<i128> {
+        let ns = self.l.body_ns.clone();
+        let (e, name) = self.l.enum_constant(&ns, &Expr::Scoped(path.to_vec()))?;
+        let TKind::Enum(def) = &self.l.an.types[e].kind else { return None };
+        let (first, last) = enum_values(def).into_iter().find(|v| v.0 == name)?.1?;
+        (first == last).then_some(first)
+    }
+
+    fn type_of(&mut self, _name: &str) -> Option<BuiltinType> {
+        None
+    }
 }
 
 /// Names and types visible in one body.
@@ -138,6 +185,13 @@ impl Linter {
             let mut declared: Declared =
                 self.inherited(node, &mut HashSet::new()).into_iter().map(|(n, l)| (n, vec![(l, Vec::new())])).collect();
             let mut dups = Dups::new();
+            self.body_ns = ns.clone();
+            self.body_assigned.clear();
+            for_each_stmt(&def.body, &mut |s| {
+                if let Stmt::Assign { target: LValue::Ident(n), .. } = s {
+                    self.body_assigned.insert(n.clone());
+                }
+            });
             self.duplicates(&def.body, &mut declared, &mut Vec::new(), false, &mut dups);
             let mut dups: Vec<_> = dups.into_iter().collect();
             dups.sort_by_key(|(_, (_, lines))| lines[0]);
@@ -242,9 +296,16 @@ impl Linter {
                 if !name.is_empty() && !name.starts_with('$') {
                     // An earlier declaration under `c` cannot meet this one
                     // under `!c`.
-                    let earlier = declared.get(name).and_then(|ds| ds.iter().find(|(_, g)| !exclusive(g, guards)));
-                    if let Some((first, _)) = earlier {
-                        out.entry(name.to_string()).or_insert_with(|| (*first, Vec::new())).1.push(line);
+                    let before: Vec<(u32, Vec<Guard>)> = declared.get(name).cloned().unwrap_or_default();
+                    let mut earlier = None;
+                    for (first, g) in &before {
+                        if !exclusive(g, guards) && !self.exclusive_by_solver(g, guards) {
+                            earlier = Some(*first);
+                            break;
+                        }
+                    }
+                    if let Some(first) = earlier {
+                        out.entry(name.to_string()).or_insert_with(|| (first, Vec::new())).1.push(line);
                     } else if in_loop && reads {
                         out.entry(name.to_string()).or_insert_with(|| (0, Vec::new())).1.push(line);
                     }
@@ -264,11 +325,32 @@ impl Linter {
                     guards.pop();
                     merge(declared, [(a, fa), (b, fb)]);
                 }
-                Stmt::Match { cases, .. } => {
+                Stmt::Match { values, cases, .. } => {
+                    // Each arm runs under its own test; the `(_)` arm under
+                    // the failure of all the others.
+                    let tests: Vec<Option<Expr>> = cases.iter().map(|c| arm_test(values, c)).collect();
+                    let any_other: Option<Expr> = tests
+                        .iter()
+                        .zip(cases)
+                        .filter(|(_, c)| !c.patterns.iter().all(|p| matches!(p, CasePattern::Wildcard)))
+                        .map(|(t, _)| t.clone())
+                        .collect::<Option<Vec<Expr>>>()
+                        .and_then(|ts| ts.into_iter().reduce(|a, b| Expr::Binary { op: BinaryOp::Or, left: Box::new(a), right: Box::new(b) }));
                     let mut arms = Vec::new();
-                    for c in cases {
+                    for (c, test) in cases.iter().zip(&tests) {
+                        let wildcard = c.patterns.iter().all(|p| matches!(p, CasePattern::Wildcard));
+                        let guard = match (wildcard, test, &any_other) {
+                            (false, Some(t), _) => Some((t.clone(), true)),
+                            (true, _, Some(o)) => Some((o.clone(), false)),
+                            _ => None,
+                        };
+                        let pushed = guard.is_some();
+                        guards.extend(guard);
                         let mut a = declared.clone();
                         let f = self.duplicates(&c.body, &mut a, guards, in_loop, out);
+                        if pushed {
+                            guards.pop();
+                        }
                         arms.push((a, f));
                     }
                     merge(declared, arms);
@@ -299,6 +381,35 @@ impl Linter {
             }
         }
         true
+    }
+
+    /// Asks Z3 whether two sets of branch conditions can hold together.
+    /// False (not known to exclude each other) without Z3, or if a
+    /// condition uses a variable the body assigns: its value is not the
+    /// same at the two places.
+    fn exclusive_by_solver(&mut self, a: &[Guard], b: &[Guard]) -> bool {
+        if a.is_empty() || b.is_empty() || self.an.solver().is_none() {
+            return false;
+        }
+        let mut reassigned = false;
+        for (c, _) in a.iter().chain(b) {
+            for_each_expr(c, &mut |x| reassigned |= matches!(x, Expr::Ident(n) if self.body_assigned.contains(n)));
+        }
+        if reassigned {
+            return false;
+        }
+        let mut cx = Conditions { l: self };
+        let mut tr = Translator::new(&mut cx);
+        // The two declarations are at different places in the body.
+        tr.cursor_changes = true;
+        let mut facts = Vec::new();
+        for (c, holds) in a.iter().chain(b) {
+            let t = tr.boolean(c);
+            facts.push(if *holds { t } else { format!("(not {})", t) });
+        }
+        let query = tr.q.clone();
+        drop(tr);
+        self.an.solver().and_then(|z| z.unsat(&query, &facts)) == Some(true)
     }
 
     // ---- narrow types ------------------------------------------------------
@@ -805,6 +916,19 @@ fn ranges(guards: &[Guard]) -> Vec<(Expr, (i128, i128))> {
         }
     }
     out
+}
+
+/// The test of a `match` arm as an expression: `v == a || (v >= b && v <= c)`.
+/// `None` for the `(_)` arm and for arms on several values.
+fn arm_test(values: &[Expr], case: &MatchCase) -> Option<Expr> {
+    let ([v], [CasePattern::Alternatives(alts)]) = (values, case.patterns.as_slice()) else { return None };
+    let bin = |op, a: &Expr, b: &Expr| Expr::Binary { op, left: Box::new(a.clone()), right: Box::new(b.clone()) };
+    alts.iter()
+        .map(|(lo, hi)| match hi {
+            None => bin(BinaryOp::Eq, v, lo),
+            Some(hi) => bin(BinaryOp::And, &bin(BinaryOp::Ge, v, lo), &bin(BinaryOp::Le, v, hi)),
+        })
+        .reduce(|a, b| bin(BinaryOp::Or, &a, &b))
 }
 
 /// `!c` -> (c, false); `c` -> (c, true).

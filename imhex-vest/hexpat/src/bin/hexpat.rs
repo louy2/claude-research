@@ -167,6 +167,9 @@ fn cmd_termination(args: &Args) -> ExitCode {
     for n in &report.notes {
         println!("note: {}", n);
     }
+    if !report.solver {
+        println!("note: Z3 was not found; the arguments that need it were not tried (set HEXPAT_Z3 or run scripts/setup-verus.sh)");
+    }
     let (proven, runtime, open) = report.count();
     println!(
         "{} type(s) and {} function(s) reachable; {} obligation(s): {} proven, {} need a run-time check, {} not proven",

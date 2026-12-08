@@ -51,7 +51,7 @@ fn duplicate_members_on_one_path() {
     // In an arm of one match, and again in an arm of a later match: the
     // case of gvas.hexpat.
     warns(
-        "struct S { u8 t;\nmatch (t) { (1): u8 kind; (2): u16 other; }\nmatch (t) { (3): u32 kind; } }; S s @ 0;",
+        "struct S { u8 t;\nmatch (t) { (1): u8 kind; (2): u16 other; }\nmatch (t) { (1 ... 3): u32 kind; } }; S s @ 0;",
         dup,
         "3: warning: `kind` may already be declared (line 2)",
     );
@@ -75,8 +75,41 @@ fn branches_that_exclude_each_other_are_not_duplicates() {
     // Ranges of one value that do not meet.
     quiet("struct S { u16 v; if ((v >= 420) && (v < 600)) u8 rate; if (v >= 600) u16 rate; }; S s @ 0;", dup);
     warns("struct S { u16 v; if (v >= 420) u8 rate; if (v >= 600) u16 rate; }; S s @ 0;", dup, "`rate` may already be declared");
+    // Arms of two matches on the same value that cannot both be taken.
+    quiet("struct S { u8 t; match (t) { (1): u8 kind; (2): u16 other; } match (t) { (3): u32 kind; (_): u8 last; } }; S s @ 0;", dup);
+    // The `(_)` arm runs for every value the others do not name, 2 among them.
+    warns("struct S { u8 t; match (t) { (1): u8 kind; (2): u16 other; } match (t) { (3): u32 kind; (_): u8 other; } }; S s @ 0;", dup, "`other`");
+    warns("struct S { u8 t; match (t) { (1): u8 kind; (2): u16 other; } match (t) { (3): u32 x; (_): u8 kind; } }; S s @ 0;", dup, "`kind`");
     // A branch that leaves the body.
     quiet("struct S { u8 t; if (t == 0) { u8 x; break; } u8 x; }; S es[while(true)] @ 0;", dup);
+}
+
+/// Conditions that only Z3 sees to exclude each other. Without it the
+/// check reports them, with "may".
+#[test]
+fn branch_conditions_compared_by_the_solver() {
+    let dup = "duplicate-member";
+    let cases = [
+        // Two different expressions of one value.
+        "struct S { u8 t; if (t + 1 == 5) u8 x; if (t == 7) u16 x; }; S s @ 0;",
+        // The shape of gvas.hexpat: under `!complete` the second match
+        // tests the same value as the first.
+        "bool complete = false; struct S { u8 kind;\nif (!complete) { match (kind) { (1): u8 guid; (2): u8 other; } }\n\
+         if (!complete) { match (complete ? kind + 1 : kind) { (2): u16 guid; (3): u8 third; } } }; S s @ 0;",
+        // Enum constants stand for their values.
+        "enum K : u8 { A = 1, B = 2 }; struct S { K k; if (k == K::A) u8 x; if (u8(k) == 2) u16 x; }; S s @ 0;",
+    ];
+    for src in cases {
+        if hexpat::smt::available() {
+            quiet(src, dup);
+        } else {
+            warns(src, dup, "may already be declared");
+        }
+    }
+    // They can hold together.
+    warns("struct S { u8 t; if (t + 1 == 5) u8 x; if (t == 4) u16 x; }; S s @ 0;", dup, "`x` may already be declared");
+    // A variable the body assigns in between does not have one value.
+    warns("struct S { u8 t; u32 k = 1; if (k + 1 == 2) u8 x; k = 6; if (k == 6) u16 x; }; S s @ 0;", dup, "`x` may already be declared");
 }
 
 #[test]
@@ -171,7 +204,7 @@ fn enum_dispatch_without_a_branch_for_every_value() {
 
 #[test]
 fn termination_and_unused_and_unresolved() {
-    warns("u32 x = 5; while (x != 0) { x = x >> 1; }", "termination", "not proven to end: no counter with a constant step");
+    warns("s32 x = 5; while (x != 0) { x = x >> 1; }", "termination", "not proven to end: no counter with a constant step");
     notes("struct E { }; E es[while(true)] @ 0;", "termination", "an entry can be empty (decided at run time)");
     quiet("struct E { u8 a; }; E es[while(true)] @ 0;", "termination");
 

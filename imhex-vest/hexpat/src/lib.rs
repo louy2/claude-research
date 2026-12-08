@@ -16,6 +16,8 @@ pub mod lint;
 pub mod lower;
 pub mod preprocess;
 pub mod reader;
+mod ranking;
+pub mod smt;
 pub mod termination;
 
 pub use error::{Error, Result};

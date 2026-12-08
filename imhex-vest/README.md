@@ -148,7 +148,9 @@ cycle in the graph.
 
 | argument | what is checked |
 |---|---|
-| counter | a variable (or `$`) moves by a constant step towards a bound; the loop does not assign the bound or call anything that could |
+| counter | a variable (or `$`) moves by a constant step towards a bound, and nothing the loop does or runs can assign the bound |
+| index | a counter goes up and the condition indexes an array, a string or the data (`$[i]`) with it; indexing past the end is an error |
+| ranking (needs Z3) | some integer value goes down in every round and never below zero: a value shifted or divided towards zero, a step that differs between branches, a bound on an expression of the counter |
 | cursor progress | every entry or round reads at least one byte on every path, and nothing it runs moves the cursor back |
 | progress in a cycle | among types that contain each other, every cycle has a member that is read after at least one byte of its parent |
 | no cycle | types that only reach other types need nothing; this is the rank argument of `interval-vest` |
@@ -158,10 +160,26 @@ decides the question for each input. This covers arrays whose entries may
 be empty or step back, and cycles of types through a placement or a pointer
 or without a byte between two instances.
 
-**Not proven**: only the limits end it. These are loops without a
-recognisable counter, recursive functions, and cycles that never put an
+**Not proven**: only the limits end it. These are loops that none of the
+arguments fits, recursive functions, and cycles that never put an
 instance at the cursor (`sizeof` of the type itself, inheritance or alias
 cycles, a template argument computed anew at every level).
+
+What a loop can change is tracked by name: the variables and member paths
+it assigns, and those assigned by every function and type it runs,
+including through `ref` parameters. So a loop that fills `seen[i]` does
+not disturb a bound read from `header.count`, and one that calls a
+function which assigns `n` does disturb `i < n`.
+
+The ranking argument (`hexpat/src/ranking.rs`, `hexpat/src/smt.rs`) runs
+one round of the loop symbolically and asks the Z3 solver whether a
+candidate value is non-negative at the start of every round and smaller at
+its end. Storing in a typed variable is modelled as the cut it is, so a
+counter that can wrap around has no ranking. Only variables with a
+declared integer type are followed. Z3 is optional: it is looked for in
+`$HEXPAT_Z3` (a path, or `off`), on the `PATH`, and where
+`scripts/setup-verus.sh` puts it. Without it the other arguments still
+run, and the summary says that Z3 was not found.
 
 The exit code is 0 if everything is proven, 3 if the rest is decided by
 run-time checks, and 2 if something is not proven or a name was not resolved.
@@ -171,15 +189,24 @@ $ target/release/hexpat termination formats/png.hexpat --all
 png.hexpat:46: array `chunks` in Png: proven: each entry reads at least 12 byte(s)
 5 type(s) and 0 function(s) reachable; 1 obligation(s): 1 proven, 0 need a run-time check, 0 not proven
 $ scripts/termination-sweep.py     # the 243 patterns of ImHex-Patterns
-243 patterns: 190 fully proven, 24 decided by run-time checks, 29 with something not proven, 0 not analysed
-611 obligations (513 distinct sites): 525 proven, 49 need a run-time check, 37 not proven
+243 patterns: 201 fully proven, 26 decided by run-time checks, 16 with something not proven, 0 not analysed
+611 obligations (513 distinct sites): 546 proven, 49 need a run-time check, 16 not proven
 ```
 
+Without Z3 the sweep gives 198 fully proven and 23 unproven obligations.
 The ten patterns in `formats/` are all fully proven. In the corpus,
 57 of the 243 have nothing to prove (no loop, no unsized array, no cycle).
-The 37 unproven obligations are 34 loops whose exit depends on the data or
-on a value that is shifted or divided, one recursive function, and two
-cycles with a computed template argument.
+The 16 unproven obligations are one recursive function, two cycles with a
+computed template argument, and 13 loops:
+
+| loops | why they are not proven |
+|---|---|
+| `std::string::replace` (4 patterns use it) | it ends because a length is recomputed from an index at the end of each round, and because of a test before the loop; that needs a loop invariant |
+| `q3demo` (3) | a bit position is advanced inside a helper that returns it packed into its result |
+| `ne` (2), `pe` (1) | a `u8` counter against a wider bound; the loops of `ne` do not end on some inputs |
+| `pickle` (1) | a scan with `std::mem::read_unsigned`, which returns 0 past the end of the data: no newline, no end |
+| `zip` (1) | a search that is repeated from a later position until a candidate is valid |
+| `dod-save` (1) | the value that goes down is declared `auto` |
 
 The static arguments hold for evaluation with the measure checks on: the
 checks keep the cursor inside the data, which bounds progress, and catch a
@@ -228,12 +255,17 @@ $ target/release/hexpat lint psafe3.hexpat test.psafe3 -I includes
 test.psafe3: note[coverage]: 200 of 600 bytes are described (33.3%); not described: 0x98-0x227 (400 bytes)
 test.psafe3: note[overlap]: 32 byte(s) are described more than once: `eof.HMAC` shares 32 byte(s) with 2 other patterns (first `marker` at 0x228-0x237)
 $ scripts/lint-sweep.py            # the 243 patterns of ImHex-Patterns
-243 patterns: 209 without warnings, 34 with warnings, 0 not analysed
+243 patterns: 213 without warnings, 30 with warnings, 0 not analysed
 ```
 
-The static checks are syntactic. `duplicate-member` knows that `c` and
-`!c`, and ranges such as `v < 600` and `v >= 600`, exclude each other, but
-not that two `match`es on related values do; it says "may". By default only
+`duplicate-member` compares the conditions two declarations are under:
+the tests of `if`s and of `match` arms. On its own it knows that `c` and
+`!c`, and ranges such as `v < 600` and `v >= 600`, exclude each other.
+With Z3 it asks whether the conditions can hold together, which also
+settles two `match`es on related values: of the five findings in
+`gvas.hexpat`, the two false ones go away and the three real ones stay.
+A condition that uses a variable the body assigns in between is not
+compared. Where it cannot tell, the check says "may". By default only
 the pattern's own file is reported (`--all` adds the files it imports);
 text pulled in with `#include` counts as the pattern's own. The ten
 patterns in `formats/` have no warnings. `hexpat/tests/lint.rs` holds the

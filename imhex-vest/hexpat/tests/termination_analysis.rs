@@ -80,7 +80,8 @@ fn counters() {
 #[test]
 fn counters_that_do_not_convince() {
     open("u32 i = 0; while (true) { i = i + 1; }", "the condition does not bound the counter");
-    open("u32 i = 0; u32 x = 5; while (x != 0) { x = x >> 1; }", "no counter with a constant step");
+    // A signed value shifted right can stay at -1 for ever.
+    open("s32 x = 5; while (x != 0) { x = x >> 1; }", "no counter with a constant step");
     // The bound moves with the counter.
     open("u32 n = 4; for (u32 i = 0, i < n, i += 1) { n = n + 1; }", "the loop assigns `n`");
     // The counter is also assigned somewhere else in the body.
@@ -90,7 +91,7 @@ fn counters_that_do_not_convince() {
     // The step goes away from the bound.
     open("for (u32 i = 0, i < 4, i -= 1) { }", "the condition does not bound the counter");
     // A function called in the loop may assign the counter.
-    open("u32 i = 0; fn reset() { i = 0; }; while (i < 4) { reset(); i = i + 1; }", "may assign variables it does not own");
+    open("u32 i = 0; fn reset() { i = 0; }; while (i < 4) { reset(); i = i + 1; }", "the loop runs something that may assign `i`");
     // The bound reads the cursor.
     open("fn f() { for (u32 i = 0, i < $, i += 1) { } }; f();", "the bound depends on the cursor");
     // The bound calls a function that reads a global.
@@ -255,4 +256,116 @@ fn the_bundled_formats_are_fully_proven() {
         seen += 1;
     }
     assert_eq!(seen, 10);
+}
+
+#[test]
+fn what_a_loop_changes_is_tracked_by_name() {
+    let counter = "moves up by 1 towards a bound the loop does not change";
+    // Assigning to one pattern does not disturb a bound read from another.
+    proven(
+        "bool seen[4]; struct H { u32 n; }; H h @ 0; fn clear() { for (u32 i = 0, i < h.n, i += 1) seen[i] = false; }; clear();",
+        counter,
+    );
+    open(
+        "struct H { u32 n; u32 m; }; H h @ 0; fn f() { for (u32 i = 0, i < h.n, i += 1) h.m = 0; }; f();",
+        "the loop may assign to a member the bound reads",
+    );
+    // A function that assigns some other global is harmless.
+    proven("u32 total = 0; fn add(u32 x) { total = total + x; }; fn f(u32 n) { for (u32 i = 0, i < n, i += 1) { add(i); } }; f(3);", counter);
+    open(
+        "u32 n = 3; fn grow() { n = n + 1; }; fn f() { for (u32 i = 0, i < n, i += 1) { grow(); } }; f();",
+        "the loop runs something that may assign `n`, which the bound uses",
+    );
+    // ... also two calls away.
+    open(
+        "u32 n = 3; fn grow() { n = n + 1; }; fn step() { grow(); }; fn f() { for (u32 i = 0, i < n, i += 1) { step(); } }; f();",
+        "may assign `n`",
+    );
+    // A `ref` parameter reaches what it is given.
+    let bump = "fn bump(ref u32 x) { x = x + 1; };";
+    open(&format!("{bump} fn f() {{ u32 n = 3; for (u32 i = 0, i < n, i += 1) {{ bump(n); }} }}; f();"), "may assign `n`");
+    proven(&format!("{bump} fn f() {{ u32 n = 3; u32 t = 0; for (u32 i = 0, i < n, i += 1) {{ bump(t); }} }}; f();"), counter);
+    open(&format!("{bump} fn f() {{ u32 n = 3; for (u32 i = 0, i < n, i += 1) {{ bump(i); }} }}; f();"), "may assign `i`");
+    // A bound that reads the data stays the same while the cursor does.
+    proven("fn f() { u32 t = 0; for (u32 i = 0, i < std::mem::read_unsigned(0, 1), i += 1) { t += 1; } return t; }; f();", counter);
+    open(
+        "fn f() { for (u32 i = 0, i < std::mem::read_unsigned($, 1), i += 1) { $ += 1; } }; f();",
+        "the bound depends on the cursor",
+    );
+}
+
+#[test]
+fn indexing_with_a_counter_ends_at_the_end() {
+    let index = "fails past the end";
+    // The decoder of type::LEB128: no bound on `i`, but `array[i - 1]`
+    // fails once `i - 1` is past the array.
+    proven(
+        "fn value(ref auto array) { u128 r = 0; for (u8 i = 1, array[i-1] & 0x80 != 0, i += 1) { r |= array[i]; } return r; }; u8 a[2] @ 0; value(a);",
+        "`i` moves up, and indexing `array` with it fails past the end",
+    );
+    proven("fn len(auto buf) { u32 i = 0; while (buf[i] != 0) { i += 1; } return i; }; len(\"ab\");", index);
+    proven("fn f() { u32 i = 0; while ($[i] != 0) { i += 1; } return i; }; f();", "indexing `$`");
+    proven("struct E { u8 k; }; E es[2] @ 0; fn f() { u32 i = 0; while (es[2 * i + 1].k != 0) { i += 1; } }; f();", index);
+    // Not if what is indexed can grow, the counter goes down, or the index
+    // does not follow the counter.
+    open("fn f(str s) { u32 i = 0; while (s[i] != 0) { s = s + \"a\"; i += 1; } }; f(\"ab\");", "does not bound the counter");
+    open("fn f(str s) { u32 i = 9; while (s[i] != 0) { i -= 1; } }; f(\"ab\");", "does not bound the counter");
+    open("fn f(str s) { u32 i = 0; while (s[0] != 0) { i += 1; } }; f(\"ab\");", "does not bound the counter");
+    // `std::mem::read_unsigned` returns 0 past the end: such a scan has no end.
+    open(
+        "fn line() { u32 i = 0; while (std::mem::read_unsigned($ + i, 1) != 10) i += 1; return i; }; line();",
+        "past the end of the data returns 0, so the scan does not stop there",
+    );
+}
+
+/// Arguments that need Z3. Without it these loops are "not proven".
+#[test]
+fn values_that_go_down() {
+    let down = "goes down in every round";
+    let cases_proven = [
+        // A value shifted or divided towards zero.
+        ("fn popcount(u8 b) { u32 c = 0; while (b != 0) { c = c + (b & 1); b = b >> 1; } return c; }; popcount(3);", "`b` goes down"),
+        ("fn f(u128 n) { s8 size = 12; for (u128 i = n - 1, i >= 0x10, i = i >> 1) { size = size - 1; } return size; }; f(100);", "`i - 16` goes down"),
+        ("fn f(u32 x) { while (x > 0) { x = x / 10; } }; f(5);", "`x` goes down"),
+        // A step that differs between branches, each guarded so that it cannot go below zero.
+        (
+            "fn f(u64 d) { u32 y = 0; while (d > 0) { if (d >= 1970) { y += 1970; d -= 1970; } else if (d >= 400) { d -= 400; } else { d -= d; } } return y; }; f(5);",
+            "`d` goes down",
+        ),
+        // The test that ends the loop is in the body.
+        ("fn f(u32 n) { u32 i = 0; while (true) { if (i >= n) break; i += 1; } }; f(5);", "`n - i` goes down"),
+        // A bound on an expression of the counter.
+        ("fn f(u32 n) { u64 i = 0; while (2 * i + 1 < n) { i += 1; } }; f(5);", down),
+    ];
+    let cases_open = [
+        // The last branch is missing: 1, 2 and 3 are stuck.
+        "fn f(u32 c) { while (c > 0) { if (c >= 400) { c -= 400; } else if (c >= 4) { c -= 4; } } }; f(5);",
+        // Below 4 the subtraction wraps around. (With `c > 0` the counter
+        // argument takes this loop and leaves the wrap to the run-time check.)
+        "fn f(u32 c) { while (c != 0) { c -= 4; } }; f(5);",
+        // A step of 2 can jump over the largest value and wrap.
+        "fn f(u32 n) { u32 i = 0; while (true) { if (i >= n) break; i += 2; } }; f(5);",
+        // A u8 counter against a u32 bound.
+        "fn f(u32 n) { u8 i = 0; while (true) { if (i >= n) break; i += 1; } }; f(5);",
+        // A variable without a declared integer type is not followed.
+        "fn f(auto v) { while (v != 0) { v = v >> 1; } }; f(5);",
+        // Something the loop calls assigns the value.
+        "u32 x = 9; fn up() { x = x + 1; }; while (x != 0) { x = x >> 1; up(); }",
+    ];
+    if !hexpat::smt::available() {
+        for (src, _) in cases_proven {
+            assert!(!report(src).all_proven(), "proven without Z3?\n{}", src);
+        }
+        return;
+    }
+    assert!(report("u8 a @ 0;").solver);
+    for (src, text) in cases_proven {
+        proven(src, text);
+        assert!(lines(src).iter().any(|l| l.contains("checked with Z3")), "{:#?}", lines(src));
+    }
+    for src in cases_open {
+        assert!(lines(src).iter().any(|l| l.contains("not proven")), "{:#?}\n{}", lines(src), src);
+    }
+    // A body that always leaves runs once.
+    proven("fn f(u32 x) { while (true) { if (x != 3) { break; } return x; } return 0; }; f(1);", "no round goes on to another");
 }

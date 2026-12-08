@@ -10,10 +10,15 @@
 //! * a `[while(...)]` or `[]` array,
 //! * a cycle in the graph (a type or function that reaches itself).
 //!
-//! Three arguments are recognised:
+//! These arguments are recognised:
 //!
 //! * **counter**: a variable moves by a constant step towards a bound the
-//!   loop does not change;
+//!   loop does not change. What a loop can change is tracked by name: its
+//!   own assignments, and those of everything it runs ([`Writes`]);
+//! * **index**: a counter goes up and the condition indexes an array, a
+//!   string or the data with it; indexing past the end is an error;
+//! * **ranking** (needs Z3, see `ranking.rs`): some integer value goes down
+//!   in every round and never below zero;
 //! * **cursor progress**: every round reads at least one byte and nothing
 //!   moves the cursor back, so the distance to the end of the data shrinks
 //!   (a read past the end is an error);
@@ -79,6 +84,8 @@ pub struct Report {
     pub notes: Vec<String>,
     pub reachable_types: usize,
     pub reachable_functions: usize,
+    /// False if no Z3 was found: the arguments that need it were not tried.
+    pub solver: bool,
 }
 
 impl Report {
@@ -214,7 +221,7 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
-    fn reads(&self) -> bool {
+    pub(crate) fn reads(&self) -> bool {
         matches!(self.kind, CtxKind::Struct | CtxKind::Union | CtxKind::Bitfield)
     }
 }
@@ -261,6 +268,87 @@ fn advance(cx: &Ctx, a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// What the result of a function depends on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Purity {
+    /// Only its arguments.
+    Pure,
+    /// Its arguments, the data and the cursor.
+    Reads,
+    /// Anything.
+    Unknown,
+}
+
+/// The purity of a native function.
+pub(crate) fn builtin_purity(name: &str) -> Purity {
+    if pure_builtin(name) {
+        Purity::Pure
+    } else if name.contains("random") || name.contains("time::epoch") || name.contains("section") || name.starts_with("std::core::set_") {
+        Purity::Unknown
+    } else {
+        Purity::Reads
+    }
+}
+
+/// What a body, and everything it runs, may assign outside itself.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Writes {
+    /// Variables it does not declare, and the roots of member paths (`g`
+    /// for `g.x[i] = ...`).
+    pub(crate) names: BTreeSet<String>,
+    /// It assigns through one of its parameters, or through `parent` or
+    /// `this`: what that reaches depends on the caller.
+    pub(crate) through_reference: bool,
+    /// It assigns `$`.
+    pub(crate) cursor: bool,
+}
+
+/// What one loop can change, for judging what stays the same in it.
+pub(crate) struct LoopEffects {
+    /// Variables the loop assigns or declares itself.
+    pub(crate) assigned: HashSet<String>,
+    /// Roots of the member paths it assigns; `None` for `parent`, `this`
+    /// or anything else that is not a plain variable.
+    pub(crate) path_roots: Vec<Option<String>>,
+    /// What the things it runs may assign.
+    pub(crate) callee_names: BTreeSet<String>,
+    /// Variables passed to something that assigns through a reference.
+    pub(crate) reference_args: HashSet<String>,
+    pub(crate) any_reference: bool,
+    /// Something it runs at the cursor assigns `$`.
+    pub(crate) callee_cursor: bool,
+    pub(crate) dollar_assigned: bool,
+    /// Parameters of the enclosing function: they may be other names for
+    /// patterns the loop reaches some other way.
+    pub(crate) params: HashSet<String>,
+}
+
+impl LoopEffects {
+    /// May the loop change the variable `n` behind its back?
+    pub(crate) fn hidden_write(&self, n: &str) -> bool {
+        self.callee_names.contains(n) || self.reference_args.contains(n)
+    }
+
+    /// May the loop change what a member path rooted at `root` reads?
+    pub(crate) fn member_write(&self, root: Option<&str>) -> bool {
+        if self.any_reference || self.path_roots.iter().any(|r| r.is_none()) {
+            return true;
+        }
+        let Some(root) = root else { return !self.path_roots.is_empty() };
+        let aliased = !self.path_roots.is_empty() && (self.params.contains(root) || self.path_roots.iter().flatten().any(|r| self.params.contains(r)));
+        aliased || self.callee_names.contains(root) || self.path_roots.iter().flatten().any(|r| r == root)
+    }
+}
+
+/// The variable at the base of `a.b[i].c`.
+pub(crate) fn path_root(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident(n) => Some(n),
+        Expr::Member { object, .. } | Expr::Index { object, .. } => path_root(object),
+        _ => None,
+    }
+}
+
 /// What a template type parameter is bound to at one instantiation.
 #[derive(Clone, Copy)]
 pub(crate) enum ArgTy {
@@ -302,11 +390,16 @@ pub(crate) struct An {
     pub(crate) wnl_local: Vec<bool>,
     pub(crate) rewind: Vec<bool>,
     pub(crate) wnl: Vec<bool>,
+    /// What each node, with everything it runs, may assign outside itself.
+    pub(crate) writes: Vec<Writes>,
+    /// The solver, once it has been asked for.
+    pub(crate) z3: Option<crate::smt::Z3>,
+    pub(crate) z3_started: bool,
     pub(crate) min_memo: HashMap<usize, Flow>,
     pub(crate) min_stack: Vec<usize>,
     /// The lowest stack position whose placeholder the current computation used.
     pub(crate) min_low: usize,
-    pub(crate) pure_memo: HashMap<usize, bool>,
+    pub(crate) pure_memo: HashMap<usize, Purity>,
     /// (node the note is about, text); `usize::MAX` for the whole pattern.
     pub(crate) notes: BTreeSet<(usize, String)>,
     /// The file of the pattern itself (not of an import or the prelude).
@@ -338,6 +431,9 @@ impl An {
             wnl_local: Vec::new(),
             rewind: Vec::new(),
             wnl: Vec::new(),
+            writes: Vec::new(),
+            z3: None,
+            z3_started: false,
             min_memo: HashMap::new(),
             min_stack: Vec::new(),
             min_low: usize::MAX,
@@ -1011,7 +1107,7 @@ impl An {
                     let cond_rewind = self.expr(cx, cond, ph);
                     let f = self.walk(cx, body, reach, ph);
                     if ph == Phase::Loops {
-                        let v = self.loop_verdict(cx, cond, None, body, reach, &f, cond_rewind);
+                        let v = self.loop_verdict(cx, None, cond, None, body, reach, &f, cond_rewind);
                         self.oblige(cx, *line, "while loop".to_string(), v);
                     }
                     // The loop may run zero times.
@@ -1024,7 +1120,7 @@ impl An {
                     let f = self.walk(cx, body, reach, ph);
                     let u = self.walk(cx, std::slice::from_ref(update), reach, ph);
                     if ph == Phase::Loops {
-                        let v = self.loop_verdict(cx, cond, Some(update), body, reach, &f, cond_rewind | u.rewind);
+                        let v = self.loop_verdict(cx, Some(init), cond, Some(update), body, reach, &f, cond_rewind | u.rewind);
                         self.oblige(cx, *line, "for loop".to_string(), v);
                     }
                     exit = min_opt(exit, f.exit);
@@ -1150,11 +1246,25 @@ impl An {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn loop_verdict(&mut self, cx: &Ctx, cond: &Expr, update: Option<&Stmt>, body: &[Stmt], reach: Option<u64>, f: &Flow, cond_rewind: bool) -> Verdict {
-        let why = match self.counter_argument(cx, cond, update, body) {
+    fn loop_verdict(
+        &mut self,
+        cx: &Ctx,
+        init: Option<&Stmt>,
+        cond: &Expr,
+        update: Option<&Stmt>,
+        body: &[Stmt],
+        reach: Option<u64>,
+        f: &Flow,
+        cond_rewind: bool,
+    ) -> Verdict {
+        let fx = self.loop_effects(cx, cond, update, body);
+        let mut why = match self.counter_argument(cx, cond, update, body, &fx) {
             Ok(arg) => return Verdict::Proven(arg),
             Err(why) => why,
         };
+        if let Some(arg) = self.index_argument(cond, update, body, &fx) {
+            return Verdict::Proven(arg);
+        }
         if cx.kind == CtxKind::Struct {
             if let Some(start) = reach {
                 let step = min_opt(f.end, f.exit).map(|m| m.saturating_sub(start));
@@ -1168,10 +1278,52 @@ impl An {
                     }
                 }
                 let read = if f.rewind || cond_rewind { "the cursor may move back" } else { "a round can read nothing" };
-                return Verdict::NotProven(format!("{}; {}", why, read));
+                why = format!("{}; {}", why, read);
             }
         }
+        if let Some(arg) = self.ranking_argument(cx, init, cond, update, body, &fx) {
+            return Verdict::Proven(arg);
+        }
+        if lenient_scan(cond, update, body) {
+            why.push_str("; a `std::mem::read_*` past the end of the data returns 0, so the scan does not stop there");
+        }
         Verdict::NotProven(why)
+    }
+
+    /// The index argument: a counter goes up, and the condition indexes an
+    /// array, a string or the data (`$[i]`) at a position that goes up with
+    /// it. Indexing past the end is an error, so the loop ends there at the
+    /// latest. The interpreter checks that the counter does not wrap.
+    fn index_argument(&mut self, cond: &Expr, update: Option<&Stmt>, body: &[Stmt], fx: &LoopEffects) -> Option<String> {
+        for (counter, up, _) in counter_candidates(update, body) {
+            let LValue::Ident(name) = &counter else { continue };
+            if !up || fx.hidden_write(name) {
+                continue;
+            }
+            let me = Expr::Ident(name.clone());
+            let mut found: Option<String> = None;
+            for_each_expr(cond, &mut |x| {
+                let Expr::Index { object, index } = x else { return };
+                if found.is_some() || !grows_with(index, &me) {
+                    return;
+                }
+                // What is indexed keeps its length: nothing assigns it.
+                let fixed = match &**object {
+                    Expr::Dollar => true,
+                    other => match path_root(other) {
+                        Some(root) => !fx.assigned.contains(root) && !fx.hidden_write(root),
+                        None => false,
+                    },
+                };
+                if fixed {
+                    found = Some(show(object));
+                }
+            });
+            if let Some(what) = found {
+                return Some(format!("`{}` moves up, and indexing `{}` with it fails past the end", name, what));
+            }
+        }
+        None
     }
 
     /// Nodes referenced directly by a statement list (types used, functions
@@ -1198,34 +1350,14 @@ impl An {
 
     /// The counter argument: a variable (or `$`) moves by a constant step
     /// towards a bound that the loop does not change.
-    fn counter_argument(&mut self, cx: &Ctx, cond: &Expr, update: Option<&Stmt>, body: &[Stmt]) -> std::result::Result<String, String> {
+    fn counter_argument(&mut self, cx: &Ctx, cond: &Expr, update: Option<&Stmt>, body: &[Stmt], fx: &LoopEffects) -> std::result::Result<String, String> {
         let candidates = counter_candidates(update, body);
-        let mut assigned: Vec<LValue> = Vec::new();
-        for_each_stmt(body, &mut |s| {
-            if let Stmt::Assign { target, .. } = s {
-                assigned.push(target.clone());
-            }
-        });
         if candidates.is_empty() {
             return Err("no counter with a constant step".to_string());
         }
-        // What the loop can touch.
         let mut all: Vec<Stmt> = body.to_vec();
         all.extend(update.cloned());
         let refs = self.subtree_refs(cx, &all, &[cond]);
-        if let Some((n, _)) = refs.iter().find(|(n, _)| self.wnl[*n]) {
-            return Err(format!("the loop uses {}, which may assign variables it does not own", self.node_name(*n)));
-        }
-        let path_assign = assigned.iter().any(|a| matches!(a, LValue::Path(_)));
-        let mut assigned_names: HashSet<String> = HashSet::new();
-        for a in &assigned {
-            if let LValue::Ident(n) = a {
-                assigned_names.insert(n.clone());
-            }
-        }
-        if let Some(Stmt::Assign { target: LValue::Ident(n), .. }) = update {
-            assigned_names.insert(n.clone());
-        }
         let mut why = "the condition does not bound the counter".to_string();
         for (counter, up, step) in &candidates {
             let counter_expr = match counter {
@@ -1243,9 +1375,14 @@ impl An {
                     why = "something in the loop may move the cursor back".to_string();
                     continue;
                 }
+            } else if let LValue::Ident(n) = counter {
+                if fx.hidden_write(n) {
+                    why = format!("the loop runs something that may assign `{}`", n);
+                    continue;
+                }
             }
             for bound in counter_bounds(cond, counter, *up) {
-                match self.invariant(cx, bound, &counter_expr, &assigned_names, path_assign) {
+                match self.invariant(cx, bound, &counter_expr, fx) {
                     Ok(()) => {
                         let name = match counter {
                             LValue::Ident(n) => format!("`{}`", n),
@@ -1266,7 +1403,7 @@ impl An {
     }
 
     /// Is `bound` the same in every round?
-    fn invariant(&mut self, cx: &Ctx, bound: &Expr, counter: &Expr, assigned: &HashSet<String>, path_assign: bool) -> std::result::Result<(), String> {
+    fn invariant(&mut self, cx: &Ctx, bound: &Expr, counter: &Expr, fx: &LoopEffects) -> std::result::Result<(), String> {
         let mut problem: Option<String> = None;
         let mut calls: Vec<Vec<String>> = Vec::new();
         for_each_expr(bound, &mut |x| {
@@ -1276,9 +1413,12 @@ impl An {
             match x {
                 _ if x == counter => problem = Some("the bound depends on the counter".to_string()),
                 Expr::Dollar => problem = Some("the bound depends on the cursor".to_string()),
-                Expr::Ident(n) if assigned.contains(n) => problem = Some(format!("the loop assigns `{}`, which the bound uses", n)),
-                Expr::Member { .. } | Expr::Index { .. } | Expr::Parent | Expr::This if path_assign => {
-                    problem = Some("the loop assigns to a member, and the bound reads one".to_string())
+                Expr::Ident(n) if fx.assigned.contains(n) => problem = Some(format!("the loop assigns `{}`, which the bound uses", n)),
+                Expr::Ident(n) if fx.hidden_write(n) => {
+                    problem = Some(format!("the loop runs something that may assign `{}`, which the bound uses", n))
+                }
+                Expr::Member { .. } | Expr::Index { .. } | Expr::Parent | Expr::This if fx.member_write(path_root(x)) => {
+                    problem = Some("the loop may assign to a member the bound reads".to_string())
                 }
                 Expr::Call { name, .. } => calls.push(name.clone()),
                 _ => {}
@@ -1287,31 +1427,34 @@ impl An {
         if let Some(p) = problem {
             return Err(p);
         }
+        // A function that looks at the data gives the same result as long
+        // as the cursor and the patterns stay as they are.
+        let still = !fx.dollar_assigned && !fx.callee_cursor && !cx.reads() && !fx.member_write(None) && fx.callee_names.is_empty();
         for name in calls {
-            let ok = match self.resolve_func(&cx.ns, &name) {
-                FuncRef::User(f) => self.arg_pure(f),
-                FuncRef::Builtin(b) => pure_builtin(&b),
-                FuncRef::Unknown => false,
+            let purity = match self.resolve_func(&cx.ns, &name) {
+                FuncRef::User(f) => self.purity(f),
+                FuncRef::Builtin(b) => builtin_purity(&b),
+                FuncRef::Unknown => Purity::Unknown,
             };
-            if !ok {
+            if !(purity == Purity::Pure || (purity == Purity::Reads && still)) {
                 return Err(format!("the bound calls `{}`, whose result may change", name.join("::")));
             }
         }
         Ok(())
     }
 
-    /// A function whose result depends only on its arguments.
-    fn arg_pure(&mut self, f: usize) -> bool {
+    /// What the result of a function depends on.
+    pub(crate) fn purity(&mut self, f: usize) -> Purity {
         if let Some(p) = self.pure_memo.get(&f) {
             return *p;
         }
         // Assume purity while checking, so that recursion does not count
         // against a function.
-        self.pure_memo.insert(f, true);
+        self.pure_memo.insert(f, Purity::Pure);
         let def = self.funcs[f].def.clone();
         let ns = self.funcs[f].ns.clone();
         let node = self.func_node(f);
-        let mut pure = !self.wnl_local[node] && !self.rewind_local[node];
+        let mut level = if self.wnl_local[node] || self.rewind_local[node] { Purity::Unknown } else { Purity::Pure };
         let mut locals: HashSet<String> = def.params.iter().map(|p| p.name.clone()).collect();
         locals.extend(def.pack.iter().cloned());
         let mut calls: Vec<Vec<String>> = Vec::new();
@@ -1320,37 +1463,44 @@ impl An {
             match s {
                 Stmt::Var(d) => {
                     locals.insert(d.name.clone());
-                    pure &= d.placement.is_none() && matches!(d.ty.base, TypeBase::Builtin(_));
+                    if d.placement.is_some() || !matches!(d.ty.base, TypeBase::Builtin(_)) {
+                        level = Purity::Unknown;
+                    }
                 }
                 Stmt::Array(d) => {
                     locals.insert(d.name.clone());
-                    pure &= d.placement.is_none() && matches!(d.ty.base, TypeBase::Builtin(_));
+                    if d.placement.is_some() || !matches!(d.ty.base, TypeBase::Builtin(_)) {
+                        level = Purity::Unknown;
+                    }
                 }
-                Stmt::Pointer(_) | Stmt::Padding { .. } => pure = false,
+                Stmt::Pointer(_) | Stmt::Padding { .. } => level = Purity::Unknown,
                 _ => {}
             }
             for e in stmt_exprs(s) {
                 for_each_expr(e, &mut |x| match x {
-                    Expr::Dollar | Expr::Parent | Expr::This => pure = false,
+                    Expr::Parent | Expr::This => level = Purity::Unknown,
+                    Expr::Dollar => level = level.max(Purity::Reads),
                     Expr::Ident(n) => reads.push(n.clone()),
                     Expr::Call { name, .. } => calls.push(name.clone()),
                     _ => {}
                 });
             }
         });
-        pure &= reads.iter().all(|n| locals.contains(n));
+        if !reads.iter().all(|n| locals.contains(n)) {
+            level = Purity::Unknown;
+        }
         for name in calls {
-            if !pure {
+            if level == Purity::Unknown {
                 break;
             }
-            pure &= match self.resolve_func(&ns, &name) {
-                FuncRef::User(g) => self.arg_pure(g),
-                FuncRef::Builtin(b) => pure_builtin(&b),
-                FuncRef::Unknown => false,
-            };
+            level = level.max(match self.resolve_func(&ns, &name) {
+                FuncRef::User(g) => self.purity(g),
+                FuncRef::Builtin(b) => builtin_purity(&b),
+                FuncRef::Unknown => Purity::Unknown,
+            });
         }
-        self.pure_memo.insert(f, pure);
-        pure
+        self.pure_memo.insert(f, level);
+        level
     }
 
     // ---- the whole analysis ----------------------------------------------
@@ -1390,10 +1540,22 @@ impl An {
         // `wnl` follows everything.
         self.rewind = self.rewind_local.clone();
         self.wnl = self.wnl_local.clone();
+        self.writes = (0..n).map(|node| self.local_writes(node)).collect();
         loop {
             let mut changed = false;
             for a in 0..n {
                 for &(b, kind) in &self.edges[a] {
+                    if kind != EdgeKind::Use && a != b {
+                        let from = self.writes[b].clone();
+                        let to = &mut self.writes[a];
+                        let before = (to.names.len(), to.through_reference, to.cursor);
+                        to.names.extend(from.names);
+                        to.through_reference |= from.through_reference;
+                        // A cursor assignment inside a placement or a
+                        // scratch evaluation is undone when that ends.
+                        to.cursor |= from.cursor && !matches!(kind, EdgeKind::Jump | EdgeKind::Scratch);
+                        changed |= before != (to.names.len(), to.through_reference, to.cursor);
+                    }
                     if !matches!(kind, EdgeKind::Jump | EdgeKind::Scratch | EdgeKind::Use) && self.rewind[b] && !self.rewind[a] {
                         self.rewind[a] = true;
                         changed = true;
@@ -1432,6 +1594,7 @@ impl An {
             },
             reachable_types: (0..self.types.len()).filter(|i| reachable[*i]).count(),
             reachable_functions: (self.types.len()..n - 1).filter(|i| reachable[*i]).count(),
+            solver: crate::smt::available(),
         };
         self.reachable = reachable;
         report
@@ -1468,6 +1631,199 @@ impl An {
             LValue::Path(_) => true,
             LValue::Dollar => false,
         })
+    }
+
+    /// What the body of `node` itself assigns outside itself.
+    fn local_writes(&self, node: usize) -> Writes {
+        let mut w = Writes::default();
+        // (name, declared `ref`)
+        let mut params: Vec<(String, bool)> = Vec::new();
+        let body: Vec<Stmt> = if node < self.types.len() {
+            match &self.types[node].kind {
+                TKind::Struct(d) | TKind::Union(d) | TKind::Bitfield(d) => d.body.clone(),
+                _ => return w,
+            }
+        } else if node < self.main_node() {
+            let def = &self.funcs[node - self.types.len()].def;
+            params = def.params.iter().map(|p| (p.name.clone(), p.ty.reference)).collect();
+            def.body.clone()
+        } else {
+            return w;
+        };
+        let mut owned: HashSet<String> = HashSet::new();
+        let mut targets = Vec::new();
+        for_each_stmt(&body, &mut |s| match s {
+            Stmt::Var(d) => {
+                owned.insert(d.name.clone());
+            }
+            Stmt::Array(d) => {
+                owned.insert(d.name.clone());
+            }
+            Stmt::Pointer(d) => {
+                owned.insert(d.name.clone());
+            }
+            Stmt::Assign { target, .. } => targets.push(target.clone()),
+            _ => {}
+        });
+        let param = |n: &str| params.iter().find(|p| p.0 == n);
+        for t in &targets {
+            match t {
+                LValue::Dollar => w.cursor = true,
+                LValue::Ident(n) => match param(n) {
+                    Some((_, true)) => w.through_reference = true,
+                    Some((_, false)) => {}
+                    None if owned.contains(n) => {}
+                    None => {
+                        w.names.insert(n.clone());
+                    }
+                },
+                // A pattern is passed by reference whatever the parameter says.
+                LValue::Path(e) => match path_root(e) {
+                    Some(n) if param(n).is_some() => w.through_reference = true,
+                    Some(n) if owned.contains(n) => {}
+                    Some(n) => {
+                        w.names.insert(n.to_string());
+                    }
+                    None => w.through_reference = true,
+                },
+            }
+        }
+        w
+    }
+
+    /// What the loop can change: its own assignments and those of
+    /// everything it runs.
+    pub(crate) fn loop_effects(&mut self, cx: &Ctx, cond: &Expr, update: Option<&Stmt>, body: &[Stmt]) -> LoopEffects {
+        let mut all: Vec<Stmt> = body.to_vec();
+        all.extend(update.cloned());
+        let mut fx = LoopEffects {
+            assigned: HashSet::new(),
+            path_roots: Vec::new(),
+            callee_names: BTreeSet::new(),
+            reference_args: HashSet::new(),
+            any_reference: false,
+            callee_cursor: false,
+            dollar_assigned: false,
+            params: HashSet::new(),
+        };
+        if cx.node >= self.types.len() && cx.node < self.main_node() {
+            fx.params = self.funcs[cx.node - self.types.len()].def.params.iter().map(|p| p.name.clone()).collect();
+        }
+        let mut calls: Vec<(Vec<String>, Vec<Expr>)> = Vec::new();
+        let mut scan = |e: &Expr| {
+            for_each_expr(e, &mut |x| {
+                if let Expr::Call { name, args, .. } = x {
+                    calls.push((name.clone(), args.clone()));
+                }
+            })
+        };
+        scan(cond);
+        for_each_stmt(&all, &mut |s| {
+            match s {
+                Stmt::Var(d) => {
+                    fx.assigned.insert(d.name.clone());
+                }
+                Stmt::Array(d) => {
+                    fx.assigned.insert(d.name.clone());
+                }
+                Stmt::Pointer(d) => {
+                    fx.assigned.insert(d.name.clone());
+                }
+                Stmt::Assign { target: LValue::Ident(n), .. } => {
+                    fx.assigned.insert(n.clone());
+                }
+                Stmt::Assign { target: LValue::Path(e), .. } => fx.path_roots.push(path_root(e).map(|r| r.to_string())),
+                Stmt::Assign { target: LValue::Dollar, .. } => fx.dollar_assigned = true,
+                _ => {}
+            }
+            for e in stmt_exprs(s) {
+                scan(e);
+            }
+        });
+        for (n, kind) in self.subtree_refs(cx, &all, &[cond]) {
+            let w = &self.writes[n];
+            fx.callee_names.extend(w.names.iter().cloned());
+            fx.any_reference |= w.through_reference && n < self.types.len();
+            fx.callee_cursor |= w.cursor && !matches!(kind, EdgeKind::Jump | EdgeKind::Scratch | EdgeKind::Use);
+        }
+        for (name, args) in calls {
+            if let FuncRef::User(f) = self.resolve_func(&cx.ns, &name) {
+                if self.writes[self.func_node(f)].through_reference {
+                    for a in &args {
+                        for_each_expr(a, &mut |x| {
+                            if let Expr::Ident(n) = x {
+                                fx.reference_args.insert(n.clone());
+                            }
+                        });
+                        // A pattern argument may be changed where it is.
+                        if path_root(a).is_some() && !matches!(a, Expr::Ident(_)) {
+                            fx.path_roots.push(path_root(a).map(|r| r.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        fx
+    }
+
+    /// The declared types of the variables visible in the body of `cx`:
+    /// its own declarations and parameters first, then the top level's.
+    pub(crate) fn var_types(&self, cx: &Ctx) -> HashMap<String, TypeRef> {
+        let mut out: HashMap<String, TypeRef> = HashMap::new();
+        let add = |stmts: &[Stmt], out: &mut HashMap<String, TypeRef>| {
+            for_each_stmt(stmts, &mut |s| {
+                if let Stmt::Var(d) = s {
+                    out.entry(d.name.clone()).or_insert_with(|| d.ty.clone());
+                }
+            })
+        };
+        if cx.node < self.types.len() {
+            if let TKind::Struct(d) | TKind::Union(d) | TKind::Bitfield(d) = &self.types[cx.node].kind {
+                add(&d.body, &mut out);
+            }
+        } else if cx.node < self.main_node() {
+            let def = &self.funcs[cx.node - self.types.len()].def;
+            for p in &def.params {
+                out.insert(p.name.clone(), p.ty.clone());
+            }
+            add(&def.body, &mut out);
+        }
+        for m in &self.main {
+            add(std::slice::from_ref(&m.stmt), &mut out);
+        }
+        out
+    }
+
+    /// The builtin type behind a type reference (through aliases and enums).
+    pub(crate) fn builtin_of(&self, ns: &[String], ty: &TypeRef) -> Option<BuiltinType> {
+        let mut ty = ty.clone();
+        let mut ns = ns.to_vec();
+        for _ in 0..16 {
+            match &ty.base {
+                TypeBase::Builtin(b) => return Some(*b),
+                TypeBase::Custom { name, .. } => {
+                    let t = self.resolve_type(&ns, name)?;
+                    let decl = &self.types[t];
+                    let next = match &decl.kind {
+                        TKind::Alias(target, _) => target.clone(),
+                        TKind::Enum(e) => e.ty.clone(),
+                        _ => return None,
+                    };
+                    ns = decl.ns.clone();
+                    ty = next;
+                }
+            }
+        }
+        None
+    }
+
+    /// The solver, started on first use; `None` if there is no Z3.
+    pub(crate) fn solver(&mut self) -> Option<&mut crate::smt::Z3> {
+        if !self.z3_started {
+            self.z3_started = true;
+            self.z3 = crate::smt::Z3::start();
+        }
+        self.z3.as_mut()
     }
 
     /// One obligation per cycle class (strongly connected component).
@@ -1557,6 +1913,74 @@ pub(crate) fn literal(e: &Expr) -> Option<u64> {
         Expr::Literal(Literal::Unsigned(n)) => u64::try_from(*n).ok(),
         Expr::Literal(Literal::Signed(n)) => u64::try_from(*n).ok(),
         _ => None,
+    }
+}
+
+/// Does `e` go up whenever `counter` does? (`i`, `i - 1`, `i + 4`, `2 * i`.)
+fn grows_with(e: &Expr, counter: &Expr) -> bool {
+    if e == counter {
+        return true;
+    }
+    let constant = |x: &Expr| literal(x).is_some();
+    match e {
+        Expr::Binary { op: BinaryOp::Add, left, right } => (grows_with(left, counter) && constant(right)) || (constant(left) && grows_with(right, counter)),
+        Expr::Binary { op: BinaryOp::Sub, left, right } => grows_with(left, counter) && constant(right),
+        Expr::Binary { op: BinaryOp::Mul, left, right } => {
+            (grows_with(left, counter) && literal(right).map(|n| n > 0).unwrap_or(false))
+                || (literal(left).map(|n| n > 0).unwrap_or(false) && grows_with(right, counter))
+        }
+        _ => false,
+    }
+}
+
+/// A scan that reads the data through `std::mem::read_*` at a position
+/// that goes up with a counter. Those reads return 0 past the end, so
+/// nothing stops the scan there.
+fn lenient_scan(cond: &Expr, update: Option<&Stmt>, body: &[Stmt]) -> bool {
+    let counters: Vec<Expr> = counter_candidates(update, body)
+        .into_iter()
+        .filter_map(|(c, up, _)| match c {
+            LValue::Ident(n) if up => Some(Expr::Ident(n)),
+            _ => None,
+        })
+        .collect();
+    let mut found = false;
+    for_each_expr(cond, &mut |x| {
+        if let Expr::Call { name, args, .. } = x {
+            let reads = name.last().map(|s| s.starts_with("read_")).unwrap_or(false);
+            if reads {
+                for c in &counters {
+                    let mut uses = false;
+                    for a in args {
+                        for_each_expr(a, &mut |y| uses |= y == c);
+                    }
+                    found |= uses;
+                }
+            }
+        }
+    });
+    found
+}
+
+/// An expression as the author wrote it, for messages (roughly).
+pub(crate) fn show(e: &Expr) -> String {
+    match e {
+        Expr::Literal(Literal::Unsigned(n)) => n.to_string(),
+        Expr::Literal(Literal::Signed(n)) => n.to_string(),
+        Expr::Literal(Literal::Bool(b)) => b.to_string(),
+        Expr::Literal(Literal::Char(c)) => format!("'{}'", *c as char),
+        Expr::Literal(Literal::String(s)) => format!("{:?}", s),
+        Expr::Literal(Literal::Float(f)) => f.to_string(),
+        Expr::Ident(n) => n.clone(),
+        Expr::Scoped(p) => p.join("::"),
+        Expr::Dollar => "$".to_string(),
+        Expr::Parent => "parent".to_string(),
+        Expr::This => "this".to_string(),
+        Expr::Member { object, member } => format!("{}.{}", show(object), member),
+        Expr::Index { object, index } => format!("{}[{}]", show(object), show(index)),
+        Expr::Binary { op, left, right } => format!("{} {} {}", show(left), op.symbol(), show(right)),
+        Expr::Call { name, args, .. } => format!("{}({})", name.join("::"), args.iter().map(show).collect::<Vec<_>>().join(", ")),
+        _ => "...".to_string(),
     }
 }
 
@@ -1694,7 +2118,7 @@ pub(crate) fn split_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 
 /// Native functions whose result depends only on their arguments and the
 /// (fixed) data.
-fn pure_builtin(name: &str) -> bool {
+pub(crate) fn pure_builtin(name: &str) -> bool {
     name.starts_with("std::string::")
         || name.starts_with("std::math::")
         || matches!(name, "std::mem::size" | "std::mem::base_address" | "std::core::member_count" | "std::sizeof_pack")

@@ -117,9 +117,9 @@ Done: every evaluation stops at a limit, which the ImHex limit pragmas can
 raise up to a cap; the measure checks stop a run where it goes wrong (`Limits`, `hexpat/tests/termination.rs`); the static
 check gives a verdict per loop, array and cycle (`hexpat termination`,
 `hexpat/src/termination.rs`, `scripts/termination-sweep.py`,
-`scripts/termination-fuzz.py`). On the 243 corpus patterns: 190 fully
-proven, 24 more decided by run-time checks, 29 with something not proven
-(37 obligations).
+`scripts/termination-fuzz.py`). On the 243 corpus patterns, with Z3: 201
+fully proven, 26 more decided by run-time checks, 16 with something not
+proven (16 obligations). Without Z3: 198 and 23 obligations.
 
 Open:
 
@@ -151,21 +151,37 @@ Open:
 - [ ] Outside the measures, left to the depth limit: template arguments
   that take a new value at every level (`T<n + 1>`), and placements into
   sections created along the way.
-- [ ] More arguments, by what the corpus needs (37 unproven obligations,
-  and 49 that are only decided at run time):
+- [ ] More arguments, by what the corpus needs (16 unproven obligations
+  with Z3, and 49 that are only decided at run time):
   - a cursor assignment that provably moves forward: `$ += n` with an
     unsigned `n`, `$ = start + size` where the entry already read `size`
-    (20 arrays, 4 cycles);
+    (20 arrays, 4 cycles). The ranking machinery could ask Z3 for this;
   - an `if`/`match` chain over an enum that covers every value, so that an
     entry cannot be empty (part of the 17 "entry can be empty");
-  - loops that shift or divide a value towards zero (`x >>= 1`,
-    `x /= 1024`), and loops whose exit is a data-dependent scan
-    (34 loops);
-  - a bound on an expression that grows with the counter (`$ + i < end`,
-    as in `ne`);
+  - facts from before the loop and loop invariants: `std::string::replace`
+    ends because `remaining_len = string_len - string_index` is restored
+    at the end of each round and because `pattern_len` was tested to be
+    positive before the loop. A value assigned unconditionally at the end
+    of every round could be assumed to have that form at the start;
+  - `auto` variables whose every assignment gives an integer
+    (`value = (value >> 7) & 0x1FFFFFF` in `dod-save`);
+  - a function that advances a position it gets and returns (`q3demo`),
+    and a search repeated from a later start (`zip`);
   - a decreasing argument for recursive functions (1 in the corpus);
   - a template argument that is computed but stays in a finite set (the
     2 cycles in gvas and one using `std::ptr::NullablePtr`).
+- [ ] The counter argument still leaves a wrapping counter to the run-time
+  check, also when Z3 is there and could say whether it can wrap. Report
+  such loops as "run-time check" instead of "proven" when Z3 finds a wrap.
+- [ ] The Z3 model computes in unbounded integers and assumes that no
+  intermediate value leaves 128 bits. Loops proven by a ranking have no
+  run-time check behind them, unlike counters, arrays and cycles.
+- [ ] The scans and codecs these loops implement have verified
+  counterparts that no pattern is translated to yet: the scan of
+  interval-vest for "find the end record", the canonical varint of the
+  Thrift codec for LEB128. That belongs to `emit-vest`.
+- [ ] Not added on purpose: builtins such as popcount or a LEB128 decoder.
+  A pattern that used them would not run in ImHex.
 - [ ] `import * from x as Name` (a whole pattern as a type) is not
   followed; the analysis reports the type as unknown.
 - [ ] `hexpat lint`, next steps:
@@ -244,6 +260,13 @@ Not filed; drafts only.
     and then a member of the same name: `pf`.
   - `pe.hexpat`: `FunctionTableEntry` has branches for 4 of the 28
     `ArchitectureType` values and reads nothing for the others.
+- [ ] **ImHex-Patterns `pickle.hexpat`: `readline` has no end.**
+  `while (std::mem::read_unsigned($ + i, 1) != '\n') i += 1;` reads 0
+  past the end of the data, so a file without a newline after the cursor
+  keeps it running until a limit. Found by the termination check and
+  reproduced: the four bytes `I123` run for 39 s to the step limit here
+  (ImHex stops at its loop limit). A test of `$ + i` against
+  `std::mem::size()` fixes it.
 - [ ] **PatternLanguage: the redeclaration check skips `match` arms.**
   - Duplicates at struct level and inside `if` are rejected at
     compile time (`validator.cpp` descends into `if`, not `match`).
