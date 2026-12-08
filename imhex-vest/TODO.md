@@ -325,6 +325,27 @@ Not filed; drafts only.
   only parse-then-serialize is proven.
 - [ ] Sets and maps, if a format needs them.
 
+## Binaries (`.github/workflows/hexpat-release.yml`)
+
+- [ ] The `release` job has not run yet: it only runs for a tag
+  `hexpat-v<version>`. Everything before it (build, tests, check of the
+  embedded solver, archives, checksums) runs on every push.
+- [ ] `vstd` and `verus_builtin` declare MIT but ship no licence file in
+  their crates, so `THIRD-PARTY-LICENSES.txt` names their licence and
+  repository without the text. Add Verus's `LICENSE` to `packaging/` and
+  have `scripts/third-party-licenses.py` use it.
+- [ ] The macOS binaries are not signed with a developer certificate or
+  notarized, and the Windows binary is not signed. A browser download on
+  macOS needs `xattr -d com.apple.quarantine`; Windows may warn about an
+  unknown publisher, and security software may dislike a program that
+  writes `z3.exe` to `%LOCALAPPDATA%` and runs it.
+- [ ] No Windows arm64 build (PyPI has a `win_arm64` wheel of Z3).
+- [ ] The embedded Z3 is stored uncompressed (18–35 MB of the binary). The
+  archives compress it; compressing inside the binary would need a
+  decompressor as a dependency.
+- [ ] The workflow tests do not include the ImHex-Patterns corpus tests
+  (they are skipped without `vendor/`).
+
 ## Housekeeping
 
 - [ ] In the cloud container used for the ImHex checks, `/app` is a

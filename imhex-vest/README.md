@@ -324,7 +324,8 @@ their solver without anything else being installed:
 Every push that touches `hexpat` runs the tests on all five and keeps the
 archives as workflow artifacts (named after the commit). Pushing a tag
 `hexpat-v<version>`, with the version of `hexpat/Cargo.toml`, also
-publishes them as a GitHub release with a `SHA256SUMS` file. Each archive
+publishes them as a GitHub release with the `SHA256SUMS` file (also an
+artifact of every run). Each archive
 holds the one binary, `packaging/README.txt`, this repository's `LICENSE`,
 Z3's licence and the licences of the Rust crates in the binary
 (`scripts/third-party-licenses.py`).
